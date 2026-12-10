@@ -4,6 +4,7 @@
 <title>Ask your documents</title>
 <link rel="stylesheet" href="/static/style.css">
 <style>
+ select{border:1px solid var(--line);border-radius:8px;background:var(--panel);color:var(--ink);padding:0 10px;max-width:170px}
 .thread{flex:1;display:flex;flex-direction:column;gap:16px;padding-bottom:16px}
 .empty{margin:auto;text-align:center;color:var(--muted);max-width:420px}
 .empty h1{color:var(--ink)}
@@ -29,6 +30,7 @@
     </div>
   </div>
   <form class="composer" id="f">
+    <select id="scope" aria-label="Search in"><option value="">All documents</option></select>
     <input type="text" id="q" placeholder="Ask a question" autocomplete="off" autofocus>
     <button class="btn" id="go">Ask</button>
   </form>
@@ -40,6 +42,9 @@ fetch('/status').then(r=>r.json()).then(d=>{
   $('st').textContent=d.ollama_running?'Ready':'Model offline';
 }).catch(()=>{$('st').textContent='Server unreachable'});
 
+fetch('/files').then(r=>r.json()).then(list=>{
+  list.forEach(f=>{const o=document.createElement('option');o.value=f.id;o.textContent=f.label;$('scope').append(o)});
+}).catch(()=>{});
 // saved chat survives page switches
 let history=[];
 try{history=JSON.parse(sessionStorage.getItem('chat')||'[]')}catch(e){}
@@ -67,7 +72,7 @@ $('f').onsubmit=async ev=>{
   add('me',q); history.push({cls:'me',text:q}); save();
   const out=add('bot','Searching documents...');
   try{
-    const r=await fetch('/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q})});
+    const r=await fetch('/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({question:q,source_file:$('scope').value||null})});
     const d=await r.json();
     if(!r.ok) throw new Error(d.detail||'Request failed');
     out.textContent=d.answer;

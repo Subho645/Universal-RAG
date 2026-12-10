@@ -83,12 +83,12 @@ async function loadDocs(){
   docs.forEach(d=>{
     const row=document.createElement('div');row.className='row';
     const left=document.createElement('div');
-    const n=document.createElement('div');n.textContent=d.name;
+    const n=document.createElement('div');n.textContent=d.label;
     const s=document.createElement('small');s.textContent=d.chunks+' chunks indexed';
     left.append(n,s);
     const del=document.createElement('button');del.className='btn ghost';del.textContent='Delete';
     del.onclick=async()=>{
-      if(!confirm('Delete '+d.name+'?'))return;
+      if(!confirm('Delete '+d.label+'?'))return;
       await api('/documents/'+encodeURIComponent(d.id),{method:'DELETE'});loadDocs();
     };
     row.append(left,del);box.append(row);
@@ -116,14 +116,16 @@ drop.ondrop=e=>{e.preventDefault();drop.classList.remove('over');addFiles(e.data
 drop.onkeydown=e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();$('file').click()}};
 
 $('up').onclick=async()=>{
+  $('up').disabled=true;
   const fd=new FormData(); files.forEach(f=>fd.append('files',f));
-  $('up').disabled=true; note($('upMsg'),'Indexing. Large files can take a few minutes.');
+  note($('upMsg'),'Indexing. Large files can take a few minutes.');
   try{
     const r=await api('/upload',{method:'POST',body:fd});
     const d=await r.json();
     if(!r.ok) throw new Error(d.detail||'Upload failed');
-    let m='Indexed: '+d.ingested.join(', ');
-    if(d.skipped.length) m+='. Skipped (unsupported): '+d.skipped.join(', ');
+    let m=d.ingested.length?'Indexed: '+d.ingested.join(', '):'Nothing new was indexed';
+    if(d.duplicates&&d.duplicates.length) m+='. Already uploaded (skipped): '+d.duplicates.join(', ');
+    if(d.skipped.length) m+='. Unsupported: '+d.skipped.join(', ');
     note($('upMsg'),m,'good');
     files=[];addFiles([]);loadDocs();
   }catch(err){note($('upMsg'),err.message,'bad');$('up').disabled=!files.length}

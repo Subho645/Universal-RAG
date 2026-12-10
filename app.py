@@ -4,6 +4,7 @@ Run: uvicorn app:app --reload
 """
 
 import os
+import re
 import shutil
 import tempfile
 from pathlib import Path
@@ -48,6 +49,7 @@ UPLOAD_DIR.mkdir(exist_ok=True)
 
 class QueryRequest(BaseModel):
     question: str
+    source_file: str | None = None
 
 
 # ─── Routes ───────────────────────────────────────
@@ -63,34 +65,37 @@ def admin_page():
 
 @app.post("/upload", dependencies=[Depends(check_admin)])
 async def upload_files(files: List[UploadFile] = File(...)):
-    """Upload one or more documents for ingestion."""
-    saved = []
-    unsupported = []
-
+    import hashlib, uuid
+    from rag_pipeline import get_qdrant_client, find_doc_by_hash
+    qc = get_qdrant_client()
+    saved, doc_ids, unsupported, duplicates = [], {}, [], []
     for file in files:
-        ext = Path(file.filename).suffix.lower()
-        if ext not in LOADERS:
-            unsupported.append(file.filename)
+        name = Path(file.filename).name
+        if Path(name).suffix.lower() not in LOADERS:
+            unsupported.append(name)
             continue
-        dest = UPLOAD_DIR / file.filename
-        with open(dest, "wb") as f:
-            shutil.copyfileobj(file.file, f)
+        data = await file.read()
+        existing = find_doc_by_hash(qc, hashlib.sha256(data).hexdigest())
+        if existing:
+            duplicates.append(f"{name} (same content as {existing.get('source_file')})")
+            continue
+        doc_id = uuid.uuid4().hex
+        folder = UPLOAD_DIR / doc_id
+        folder.mkdir(parents=True, exist_ok=True)
+        dest = folder / name
+        dest.write_bytes(data)
         saved.append(str(dest))
-
+        doc_ids[str(dest)] = doc_id
     if not saved:
+        if duplicates:
+            return {"status": "success", "ingested": [], "skipped": unsupported, "duplicates": duplicates}
         raise HTTPException(400, detail=f"No supported files uploaded. Unsupported: {unsupported}")
-
     try:
-        rag.ingest(saved)
+        rag.ingest(saved, doc_ids)
     except Exception as e:
         raise HTTPException(500, detail=f"Ingestion failed: {str(e)}")
-
-    return {
-        "status": "success",
-        "ingested": [Path(p).name for p in saved],
-        "skipped": unsupported,
-    }
-
+    return {"status": "success", "ingested": [Path(p).name for p in saved],
+            "skipped": unsupported, "duplicates": duplicates}
 
 @app.post("/query")
 def query(req: QueryRequest):
@@ -98,7 +103,7 @@ def query(req: QueryRequest):
     if not req.question.strip():
         raise HTTPException(400, detail="Question cannot be empty.")
     try:
-        result = rag.query(req.question)
+        result = rag.query(req.question, req.source_file)
         return result
     except Exception as e:
         import traceback
@@ -140,31 +145,49 @@ def reset_db():
     from rag_pipeline import get_qdrant_client, get_collection_name
     client = get_qdrant_client()
     for col in client.get_collections().collections:
-        if col.name.startswith("doc_"):
+        if col.name.startswith("doc_") or col.name.startswith("documents"):
             client.delete_collection(col.name)
     for f in UPLOAD_DIR.iterdir():
         f.unlink()
     rag.client = None
     return {"status": "reset complete"}
+def _file_counts():
+    from collections import Counter
+    from qdrant_client.models import Filter, FieldCondition, MatchValue
+    from rag_pipeline import get_qdrant_client, COLLECTION
+    qc = get_qdrant_client()
+    if COLLECTION not in [c.name for c in qc.get_collections().collections]:
+        return []
+    docs = []
+    for h in qc.facet(collection_name=COLLECTION, key="doc_id", limit=500).hits:
+        pts = qc.scroll(COLLECTION, scroll_filter=Filter(must=[FieldCondition(
+            key="doc_id", match=MatchValue(value=h.value))]),
+            limit=1, with_payload=True)[0]
+        p = pts[0].payload if pts else {}
+        docs.append({"id": h.value, "name": p.get("source_file", h.value),
+                     "chunks": h.count, "uploaded_at": p.get("uploaded_at", "")})
+    names = Counter(d["name"] for d in docs)
+    for d in docs:
+        d["label"] = d["name"] if names[d["name"]] == 1 else \
+            f'{d["name"]} ({d["uploaded_at"][:10]} {d["id"][:4]})'
+    return docs
+
+@app.get("/files")
+def files():
+    return [{"id": d["id"], "label": d["label"]} for d in _file_counts()]
+
 @app.get("/documents", dependencies=[Depends(check_admin)])
 def list_documents():
-    from rag_pipeline import get_qdrant_client
-    qc = get_qdrant_client()
-    docs = []
-    for c in qc.get_collections().collections:
-        if not c.name.startswith("doc_"):
-            continue
-        pts = qc.scroll(c.name, limit=1, with_payload=True)[0]
-        label = pts[0].payload.get("source_file", c.name) if pts else c.name
-        docs.append({"id": c.name, "name": label,
-                     "chunks": qc.get_collection(c.name).points_count})
-    return docs
+    return _file_counts()
 
 @app.delete("/documents/{doc_id}", dependencies=[Depends(check_admin)])
 def delete_document(doc_id: str):
-    from rag_pipeline import get_qdrant_client
-    if not doc_id.startswith("doc_"):
+    from qdrant_client.models import Filter, FieldCondition, MatchValue, FilterSelector
+    from rag_pipeline import get_qdrant_client, COLLECTION
+    if not re.fullmatch(r"[0-9a-f]{32}", doc_id):
         raise HTTPException(400, detail="Invalid document id")
-    get_qdrant_client().delete_collection(doc_id)
+    get_qdrant_client().delete(collection_name=COLLECTION, points_selector=FilterSelector(
+        filter=Filter(must=[FieldCondition(key="doc_id", match=MatchValue(value=doc_id))])))
+    shutil.rmtree(UPLOAD_DIR / doc_id, ignore_errors=True)
     return {"status": "deleted"}
   

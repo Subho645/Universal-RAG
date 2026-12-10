@@ -26,6 +26,7 @@ load_dotenv()
 QDRANT_HOST    = os.getenv("QDRANT_HOST", "localhost")
 QDRANT_PORT    = int(os.getenv("QDRANT_PORT", "6333"))
 QDRANT_API_KEY = os.getenv("QDRANT_API_KEY") or None
+COLLECTION = "documents_v2"
 EMBED_DIM      = 768  # nomic-embed-text output dimension
 
 
@@ -321,32 +322,89 @@ def get_qdrant_client():
     return client
 
 
-def get_collection_name(file_path: str) -> str:
-    name = Path(file_path).stem
-    name = re.sub(r'[^a-zA-Z0-9_-]', '_', name)[:40]
-    return f"doc_{name}".lower()
 
 
-def ensure_collection(client, col_name: str):
-    """Create Qdrant collection if it doesn't exist."""
-    from qdrant_client.models import Distance, VectorParams
-    existing = [c.name for c in client.get_collections().collections]
-    if col_name not in existing:
+_sparse_model = None
+_reranker = None
+
+def get_sparse_model():
+    global _sparse_model
+    if _sparse_model is None:
+        from fastembed import SparseTextEmbedding
+        _sparse_model = SparseTextEmbedding("Qdrant/bm25")
+    return _sparse_model
+
+def sparse_docs(texts):
+    from qdrant_client.models import SparseVector
+    return [SparseVector(indices=e.indices.tolist(), values=e.values.tolist())
+            for e in get_sparse_model().embed(texts)]
+
+def sparse_query(text):
+    from qdrant_client.models import SparseVector
+    e = list(get_sparse_model().query_embed(text))[0]
+    return SparseVector(indices=e.indices.tolist(), values=e.values.tolist())
+
+def rerank(query, results, keep):
+    """Re-read each candidate against the question and reorder. Skips quietly if it fails."""
+    global _reranker
+    if len(results) <= 1:
+        return results
+    try:
+        import math
+        if _reranker is None:
+            from sentence_transformers import CrossEncoder
+            _reranker = CrossEncoder("BAAI/bge-reranker-v2-m3", max_length=512)
+        scores = _reranker.predict([(query, r["content"]) for r in results])
+        ranked = sorted(zip(scores, results), key=lambda x: x[0], reverse=True)
+        out = []
+        for s, r in ranked[:keep]:
+            r = dict(r)
+            r["distance"] = 1 - 1 / (1 + math.exp(-float(s)))
+            out.append(r)
+        return out
+    except Exception as e:
+        logger.warning(f"Reranker skipped: {e}")
+        return results[:keep]
+def ensure_collection(client):
+    from qdrant_client.models import (Distance, VectorParams, SparseVectorParams, Modifier,
+        PayloadSchemaType, TextIndexParams, TextIndexType, TokenizerType)
+    if COLLECTION not in [c.name for c in client.get_collections().collections]:
         client.create_collection(
-            collection_name=col_name,
-            vectors_config=VectorParams(size=EMBED_DIM, distance=Distance.COSINE),
+            collection_name=COLLECTION,
+            vectors_config={"dense": VectorParams(size=EMBED_DIM, distance=Distance.COSINE)},
+            sparse_vectors_config={"bm25": SparseVectorParams(modifier=Modifier.IDF)},
         )
-        logger.info(f"Created Qdrant collection: {col_name}")
+        logger.info(f"Created collection '{COLLECTION}'")
+    for field in ("source_file", "doc_id", "file_hash"):
+        try:
+            client.create_payload_index(COLLECTION, field, PayloadSchemaType.KEYWORD)
+        except Exception:
+            pass
+    try:
+        client.create_payload_index(COLLECTION, "text", TextIndexParams(
+            type=TextIndexType.TEXT, tokenizer=TokenizerType.WORD,
+            min_token_len=2, max_token_len=30, lowercase=True))
+    except Exception:
+        pass
 
+def find_doc_by_hash(client, file_hash):
+    from qdrant_client.models import Filter, FieldCondition, MatchValue
+    if COLLECTION not in [c.name for c in client.get_collections().collections]:
+        return None
+    pts = client.scroll(COLLECTION, scroll_filter=Filter(must=[FieldCondition(
+        key="file_hash", match=MatchValue(value=file_hash))]),
+        limit=1, with_payload=True)[0]
+    return pts[0].payload if pts else None
 
 def ingest_documents(
     file_paths: List[str],
     db_path: str = "./rag_db",       # kept for API compatibility, unused with Qdrant
     chunk_size: int = 500,
     chunk_overlap: int = 50,
-    embedding_model: str = "nomic-embed-text"
+    embedding_model: str = "nomic-embed-text",
+    doc_ids: Dict[str, str] = None
 ):
-    from qdrant_client.models import PointStruct
+    from qdrant_client.models import PointStruct, Filter, FieldCondition, MatchValue, FilterSelector
 
     client = get_qdrant_client()
 
@@ -363,16 +421,21 @@ def ingest_documents(
         if not all_chunks:
             continue
 
-        col_name = get_collection_name(path)
-        ensure_collection(client, col_name)
+        ensure_collection(client)
+        import hashlib
+        from datetime import datetime
+        doc_id = (doc_ids or {}).get(path) or uuid.uuid4().hex
+        file_hash = hashlib.sha256(open(path, "rb").read()).hexdigest()
+        uploaded_at = datetime.now().isoformat(timespec="seconds")
 
-        logger.info(f"Indexing {len(all_chunks)} chunks for {Path(path).name} → '{col_name}'")
+        logger.info(f"Indexing {len(all_chunks)} chunks for {Path(path).name} → '{COLLECTION}'")
 
         batch_size = 50
         for i in range(0, len(all_chunks), batch_size):
             batch = all_chunks[i:i + batch_size]
             points = []
-            for chunk in batch:
+            sparse = sparse_docs([c["content"] for c in batch])
+            for chunk, sp in zip(batch, sparse):
                 embedding = get_ollama_embedding(chunk["content"], embedding_model)
                 # Qdrant payload must have only string/int/float/bool values
                 payload = {
@@ -381,13 +444,16 @@ def ingest_documents(
                     "source_file": Path(path).name,
                     "doc_type":    str(chunk["metadata"].get("type", "")),
                     "chunk_index": int(chunk["metadata"].get("chunk", 0)),
+                    "doc_id":      doc_id,
+                    "file_hash":   file_hash,
+                    "uploaded_at": uploaded_at,
                 }
                 points.append(PointStruct(
                     id=str(uuid.uuid4()),
-                    vector=embedding,
+                    vector={"dense": embedding, "bm25": sp},
                     payload=payload,
                 ))
-            client.upsert(collection_name=col_name, points=points)
+            client.upsert(collection_name=COLLECTION, points=points)
             logger.info(f"  Upserted batch {i}–{i + len(batch)}")
 
         logger.info(f"Done indexing: {Path(path).name}")
@@ -399,166 +465,106 @@ def ingest_documents(
 # ─────────────────────────────────────────────
 # 5. RETRIEVAL
 # ─────────────────────────────────────────────
+def diversify(results, top_k, per_doc):
+    """Pick the best chunks, but at most `per_doc` from any single document."""
+    picked, counts, rest = [], {}, []
+    for r in results:                      # results are already sorted best-first
+        d = r["metadata"].get("doc_id", "")
+        if counts.get(d, 0) < per_doc:
+            picked.append(r)
+            counts[d] = counts.get(d, 0) + 1
+        else:
+            rest.append(r)
+        if len(picked) == top_k:
+            break
+    for r in rest:                         # backfill if other docs had too few matches
+        if len(picked) >= top_k:
+            break
+        picked.append(r)
+    picked.sort(key=lambda x: x["distance"])
+    return picked
+def retrieve(query: str, client, top_k: int = 8, source_file: str = None) -> List[Dict]:
+    from qdrant_client.models import (Filter, FieldCondition, MatchText, MatchValue,
+                                      Prefetch, FusionQuery, Fusion)
 
-def retrieve(query: str, client, top_k: int = 8) -> List[Dict]:
-    from qdrant_client.models import Filter, FieldCondition, MatchText
+    if COLLECTION not in [c.name for c in client.get_collections().collections]:
+        return []
 
     query_embedding = get_ollama_embedding(query)
-    query_upper = query.upper()
+    logger.info(f"Query: '{query}' (file: {source_file or 'all'})")
 
-    # ── List all doc_ collections ──
-    all_col_names = [
-        c.name for c in client.get_collections().collections
-        if c.name.startswith("doc_")
-    ]
-    if not all_col_names:
-        logger.warning("No collections found in Qdrant.")
-        return []
+    def flt(fname=None, text=None):
+        must = []
+        if fname:
+            must.append(FieldCondition(key="doc_id", match=MatchValue(value=fname)))
+        if text:
+            must.append(FieldCondition(key="text", match=MatchText(text=text)))
+        return Filter(must=must) if must else None
 
-    logger.info(f"Query: '{query}'")
-    logger.info(f"Collections found: {all_col_names}")
+    def item(payload, distance):
+        return {"content": payload["text"],
+                "metadata": {"source": payload.get("source", ""),
+                             "doc_id": payload.get("doc_id", "")},
+                "distance": distance}
 
-    # ── Step 1: Score each collection with a quick top-2 search ──
-    collection_scores = []
-    for col_name in all_col_names:
-        try:
-            results = client.query_points(
-                collection_name=col_name,
-                query=query_embedding,
-                limit=2,
-                with_payload=False,
-            ).points
-            if results:
-                best_score = max(r.score for r in results)  # Qdrant: higher = better
-                collection_scores.append((col_name, best_score))
-        except Exception as e:
-            logger.warning(f"Scoring failed for {col_name}: {e}")
+    
 
-    if not collection_scores:
-        return []
-
-    # Sort descending — highest score = most relevant
-    collection_scores.sort(key=lambda x: x[1], reverse=True)
-    logger.info(f"Collection scores: {[(n, round(s, 3)) for n, s in collection_scores]}")
-
-    # ── Step 2: Name extraction for person-specific queries ──
+    # ── person-name lookup ──
     name_results = []
     name_match = re.search(
         r'(?:OF|ABOUT|FOR)\s+([A-Z]+(?:\s[A-Z]+){0,2})(?:\?|$|\s+IS|\s+HAS|\s+WAS)',
-        query_upper
-    )
+        query.upper())
     if name_match:
         matched = name_match.group(1).strip()
-        non_name_words = {
-            "POLICE", "THE", "ORDER", "GOVERNMENT", "DISTRICT", "STATE",
-            "DEPARTMENT", "INDIA", "BENGAL", "WEST", "RULES", "ACT",
-            "SECTION", "ARTICLE", "CLAUSE", "LIST", "AWARD", "STATION"
-        }
-        if len(matched.split()) > 3 or len(matched) > 40 or set(matched.split()).issubset(non_name_words):
+        non_name_words = {"POLICE", "THE", "ORDER", "GOVERNMENT", "DISTRICT", "STATE",
+                          "DEPARTMENT", "INDIA", "BENGAL", "WEST", "RULES", "ACT",
+                          "SECTION", "ARTICLE", "CLAUSE", "LIST", "AWARD", "STATION"}
+        if (len(matched.split()) > 3 or len(matched) > 40
+                or set(matched.split()).issubset(non_name_words)):
             name_match = None
-            logger.info(f"Rejected name match: {matched}")
-
     if name_match:
         full_name = name_match.group(1).strip()
         logger.info(f"Extracted name: {full_name}")
-        name_words = [w for w in full_name.split() if len(w) > 2]
-
-        # Search in top collection only for name
-        top_col = collection_scores[0][0]
-        for search_term in [full_name] + name_words:
-            try:
-                results = client.scroll(
-                    collection_name=top_col,
-                    scroll_filter=Filter(
-                        must=[FieldCondition(key="text", match=MatchText(text=search_term))]
-                    ),
-                    limit=10,
-                    with_payload=True,
-                    with_vectors=False,
-                )[0]
-                for r in results:
-                    name_results.append({
-                        "content":  r.payload["text"],
-                        "metadata": {"source": r.payload.get("source", "")},
-                        "distance": 0.0,  # highest priority
-                    })
-                if name_results:
-                    break  # full name matched — no need for word-by-word
-            except Exception as e:
-                logger.warning(f"Name search failed for '{search_term}': {e}")
-
-    # ── Step 3: Vector search in top 3 collections ──
-    all_results = list(name_results)
-    seen = {r["content"][:80] for r in all_results}
-
-    for col_name, _ in collection_scores[:3]:
-        try:
-            results = client.query_points(
-                collection_name=col_name,
-                query=query_embedding,
-                limit=top_k,
-                with_payload=True,
-            ).points
-            for r in results:
-                text = r.payload["text"]
-                if text[:80] not in seen:
-                    seen.add(text[:80])
-                    all_results.append({
-                        "content":  text,
-                        "metadata": {"source": r.payload.get("source", "")},
-                        "distance": 1 - r.score,  # convert similarity to distance
-                    })
-        except Exception as e:
-            logger.warning(f"Vector search failed for {col_name}: {e}")
-
-    # ── Step 4: Keyword search in top 3 collections ──
-    stopwords = {
-        "what", "is", "the", "of", "a", "an", "in", "at", "for", "to",
-        "and", "or", "tell", "me", "give", "find", "show", "who", "where",
-        "when", "how", "which", "his", "her", "about", "please", "can"
-    }
-    query_words = [
-        w.lower().strip("?.,;:")
-        for w in query.split()
-        if w.lower() not in stopwords and len(w) > 3
-    ]
-
-    for col_name, _ in collection_scores[:3]:
-        if len(all_results) >= top_k * 3:
-            break
-        for word in query_words[:4]:
-            if len(all_results) >= top_k * 3:
+        for term in [full_name] + [w for w in full_name.split() if len(w) > 2]:
+            pts = client.scroll(collection_name=COLLECTION,
+                                scroll_filter=flt(source_file, term), limit=10,
+                                with_payload=True, with_vectors=False)[0]
+            name_results = [item(p.payload, 0.0) for p in pts]
+            if name_results:
                 break
-            try:
-                results = client.scroll(
-                    collection_name=col_name,
-                    scroll_filter=Filter(
-                        must=[FieldCondition(key="text", match=MatchText(text=word))]
-                    ),
-                    limit=10,
-                    with_payload=True,
-                    with_vectors=False,
-                )[0]
-                for r in results:
-                    text = r.payload["text"]
-                    if text[:80] not in seen:
-                        seen.add(text[:80])
-                        all_results.append({
-                            "content":  text,
-                            "metadata": {"source": r.payload.get("source", "")},
-                            "distance": 0.2,
-                        })
-            except Exception as e:
-                logger.warning(f"Keyword search failed for '{word}': {e}")
 
-    all_results.sort(key=lambda x: x["distance"])
-    logger.info(f"Final results count: {len(all_results)}, sending top {top_k}")
+      # ── name found: send only that record ──
     if name_results:
-        return name_results[:top_k]
-    for i, d in enumerate(all_results[:top_k]):
-        logger.info(f"  Chunk {i}: {d['content'][:80]}")
-    return all_results[:top_k]
+        final = name_results[:top_k]
+        for i, d in enumerate(final):
+            logger.info(f"  Chunk {i}: {d['content'][:80]}")
+        return final
 
+    # ── hybrid search: dense + BM25, fused with RRF inside Qdrant ──
+    doc_filter = flt(source_file)
+    hits = client.query_points(
+        collection_name=COLLECTION,
+        prefetch=[
+            Prefetch(query=get_ollama_embedding(query), using="dense", limit=30, filter=doc_filter),
+            Prefetch(query=sparse_query(query), using="bm25", limit=30, filter=doc_filter),
+        ],
+        query=FusionQuery(fusion=Fusion.RRF),
+        limit=20,
+        with_payload=True,
+    ).points
+    candidates = [item(p.payload, rank / 100) for rank, p in enumerate(hits)]
+
+    # ── rerank, then cap chunks per document ──
+    candidates = rerank(query, candidates, keep=12)
+    if source_file:
+        final = candidates[:top_k]
+    else:
+        final = diversify(candidates, top_k, max(2, top_k // 2))
+
+    logger.info(f"Candidates: {len(hits)}, sending {len(final)}")
+    for i, d in enumerate(final):
+        logger.info(f"  Chunk {i}: {d['content'][:80]}")
+    return final  
 
 # ─────────────────────────────────────────────
 # 6. OLLAMA LLM ANSWER GENERATION
@@ -601,7 +607,7 @@ Answer (be specific and direct):"""
     )
     resp.raise_for_status()
     return resp.json()["response"].strip()
-
+     
 
 # ─────────────────────────────────────────────
 # 7. MAIN PIPELINE CLASS
@@ -630,7 +636,7 @@ class UniversalRAG:
             self.client = get_qdrant_client()
         return self.client
 
-    def ingest(self, paths: List[str]):
+    def ingest(self, paths: List[str],doc_ids: Dict[str, str] = None):
         file_paths = []
         for p in paths:
             path = Path(p)
@@ -648,14 +654,15 @@ class UniversalRAG:
             chunk_size=self.chunk_size,
             chunk_overlap=self.chunk_overlap,
             embedding_model=self.embedding_model,
+            doc_ids=doc_ids,
         )
 
     def load(self):
         self.client = get_qdrant_client()
 
-    def query(self, question: str) -> Dict[str, Any]:
+    def query(self, question: str, source_file: str = None ) -> Dict[str, Any]:
         client = self._get_client()
-        context_docs = retrieve(question, client, self.top_k)
+        context_docs = retrieve(question, client, self.top_k, source_file)
         answer = generate_answer(question, context_docs, self.llm_model)
         return {
             "question": question,
